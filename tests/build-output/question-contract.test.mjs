@@ -48,7 +48,7 @@ function fixture(t, PTYSession, mode = 'legacy') {
     formatInput: input => input,
   };
   const session = new PTYSession(adapter, { name: 'ordinary-fixture', type: 'fixture' }, logger, false);
-  const questions = [], completed = [], statuses = [], writes = [];
+  const questions = [], completed = [], statuses = [], writes = [], blocking = [], auth = [];
   let data;
   session._status = 'busy';
   session.ptyProcess = {
@@ -59,8 +59,10 @@ function fixture(t, PTYSession, mode = 'legacy') {
   session.on('question', value => questions.push(value));
   session.on('task_complete', value => completed.push(value));
   session.on('status_changed', value => statuses.push(value));
+  session.on('blocking_prompt', value => blocking.push(value));
+  session.on('auth_required', value => auth.push(value));
   return {
-    session, adapter, questions, completed, statuses, writes,
+    session, adapter, questions, completed, statuses, writes, blocking, auth,
     data: text => data(text),
     hook: () => session.notifyHookEvent('task_complete'),
     tick: ms => t.mock.timers.tick(ms),
@@ -70,6 +72,34 @@ function fixture(t, PTYSession, mode = 'legacy') {
 for (const format of ['require', 'import']) {
   const entry = join(root, pkg.exports['.'][format]);
   const { PTYSession } = format === 'require' ? require(entry) : await import(pathToFileURL(entry));
+
+  test(`${format}: a normal completion hook keeps an ordinary blocker`, t => {
+    const x = fixture(t, PTYSession);
+    const marker = 'LOCAL PERMISSION MARKER';
+    x.adapter.detectBlockingPrompt = output => output === marker
+      ? { detected: true, type: 'permission', prompt: marker, canAutoRespond: false }
+      : { detected: false };
+    x.data(marker);
+    x.hook();
+    assert.deepEqual(x.completed, []);
+    assert.equal(x.blocking.length, 1);
+    assert.deepEqual(x.questions, []);
+    assert.equal(x.session.status, 'busy');
+    assert.equal(x.session.getOutputBuffer(), marker);
+  });
+
+  test(`${format}: a normal completion hook keeps an ordinary login request`, t => {
+    const x = fixture(t, PTYSession);
+    const marker = 'LOCAL LOGIN MARKER';
+    x.adapter.detectLogin = output => ({ required: output === marker });
+    x.data(marker);
+    x.hook();
+    assert.deepEqual(x.completed, []);
+    assert.equal(x.auth.length, 1);
+    assert.deepEqual(x.questions, []);
+    assert.equal(x.session.status, 'authenticating');
+    assert.equal(x.session.getOutputBuffer(), marker);
+  });
 
   test(`${format}: a legacy question is not a completed turn`, t => {
     const x = fixture(t, PTYSession);

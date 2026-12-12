@@ -921,6 +921,20 @@ export class PTYSession extends EventEmitter {
     }
 
     const output = this.detectionOutput;
+    // An idle or completion signal must not discard an unresolved prompt,
+    // even when the adapter does not opt into semantic turn parsing.
+    if (this.adapter.detectBlockingPrompt?.(output).detected) {
+      this.detectAndHandleBlockingPrompt();
+      return false;
+    }
+    const login = this.adapter.detectLogin(output);
+    if (login.required) {
+      this._status = 'authenticating';
+      this.cancelTaskComplete();
+      this.clearStallTimer();
+      this.emitAuthRequired(login);
+      return false;
+    }
     const semantic = this.adapter.parseTurnOutput;
     // npm 1.12.3 already consults the legacy parser at a turn boundary.
     // Preserve its positive question detections, but do not promote generic
@@ -932,18 +946,6 @@ export class PTYSession extends EventEmitter {
     const legacyQuestion = legacy?.isComplete && legacy.isQuestion && legacy.content.trim();
     let parsed: ParsedOutput | null = null;
     if (semantic || this.question || legacyQuestion) {
-      if (this.adapter.detectBlockingPrompt?.(output).detected) {
-        this.detectAndHandleBlockingPrompt();
-        return false;
-      }
-      const login = this.adapter.detectLogin(output);
-      if (login.required) {
-        this._status = 'authenticating';
-        this.cancelTaskComplete();
-        this.clearStallTimer();
-        this.emitAuthRequired(login);
-        return false;
-      }
       if (this.question && (!this.question.submitted || !output.trim())) {
         return false;
       }

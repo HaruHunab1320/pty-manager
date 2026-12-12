@@ -554,23 +554,23 @@ The timeline classifies each trace step as:
 - `completed`
 
 ```typescript
-// Enable stall detection with a pluggable classifier
+import { PTYManager } from 'pty-manager';
+
+// Configure detection and classification on the manager.
+const manager = new PTYManager({
+  stallDetectionEnabled: true,
+  stallTimeoutMs: 15000,
+  onStallClassify: async (_sessionId, output) =>
+    output.includes('Press Enter to continue')
+      ? { state: 'waiting_for_input', prompt: 'Press Enter to continue' }
+      : { state: 'still_working' },
+});
+
+// After registering an adapter, a session can override just the timeout.
 const session = await manager.spawn({
   name: 'agent',
   type: 'claude',
-  stallDetection: {
-    enabled: true,
-    timeoutMs: 15000,
-    classify: async (output, stallDurationMs) => {
-      // Use an LLM or heuristics to classify the stalled output
-      return {
-        type: 'blocking_prompt',
-        confidence: 0.9,
-        suggestedResponse: 'keys:enter',  // or plain text like 'y'
-        reasoning: 'Trust folder dialog detected',
-      };
-    },
-  },
+  stallTimeoutMs: 20000,
 });
 ```
 
