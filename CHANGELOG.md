@@ -2,7 +2,21 @@
 
 All notable changes to `pty-manager` will be documented in this file.
 
-## [1.12.2] - Unreleased
+## [1.12.4] - Unreleased
+
+### Fixed
+- Preserve question delivery for existing adapters. Keep unresolved blocking prompts and login requests from being discarded at a completion boundary.
+- Keep the question pending when native input fails, bracketed paste is still open, or a delayed Enter has not been delivered. Preserve the raw completion payload across ordinary pager and menu input.
+
+### Adapter compatibility
+- Adapters that implement `parseTurnOutput` opt in to strict reply detection after a question. Adapters without it retain the 1.12.3 default: a generic response, explicit answer, or other nonblank output can complete a submitted turn at a confirmed boundary. That legacy path can still mistake footer redraws or input echoes for replies. Ordinary turns still complete with raw output.
+
+## [1.12.3]
+
+### Fixed
+- The npm release made conversational questions distinct from completed turns and kept unanswered questions pending through completion hooks.
+
+## [1.12.2]
 
 ### Fixed
 - **ESM consumers crashed on spawn** — the ESM build (`dist/index.mjs`) referenced `__dirname`, which does not exist in ES modules, so `ensurePty()` threw `ReferenceError: __dirname is not defined`. The build now supplies filename/directory shims and a Node `createRequire` bridge for the external native `node-pty` dependency. The directory shim alone passed preflight but still failed during actual PTY spawn. CommonJS consumers were unaffected.

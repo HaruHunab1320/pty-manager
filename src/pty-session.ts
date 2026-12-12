@@ -16,6 +16,7 @@ import type {
   BlockingPromptInfo,
   Logger,
   LoginDetection,
+  ParsedOutput,
   SessionHandle,
   SessionMessage,
   SessionStatus,
@@ -53,8 +54,8 @@ export interface PTYSessionEvents {
   stall_detected: (recentOutput: string, stallDurationMs: number) => void;
   status_changed: (status: SessionStatus) => void;
   /**
-   * Fired when the agent's turn completes. `output` is the session's
-   * output buffer captured just before it is cleared for the next turn —
+   * Fired when a turn completes without an unanswered question. `output` is
+   * the session's output buffer captured just before it is cleared for the next turn —
    * consumers must use this payload rather than `getOutputBuffer()`,
    * which is already empty by the time the event fires.
    */
@@ -249,9 +250,35 @@ export const SPECIAL_KEYS: Record<string, string> = {
 const BRACKETED_PASTE_START = '\x1b[200~';
 const BRACKETED_PASTE_END = '\x1b[201~';
 
+// Carry only a possible delimiter prefix between native writes. CR/LF and
+// key aliases all pass through this same byte-stream interpretation.
+function scanInput(data: string, paste: { inside: boolean; prefix: string }) {
+  const input = paste.prefix + data;
+  let inside = paste.inside;
+  let submitted = false;
+  for (const [token] of input.matchAll(/\x1b\[20[01]~|[\r\n]/g)) {
+    if (token === BRACKETED_PASTE_START) inside = true;
+    else if (token === BRACKETED_PASTE_END) inside = false;
+    else if (!inside) submitted = true;
+  }
+  const escape = input.lastIndexOf('\x1b');
+  const tail = escape < 0 ? '' : input.slice(escape);
+  const marker = inside ? BRACKETED_PASTE_END : BRACKETED_PASTE_START;
+  const prefix = marker.startsWith(tail) ? tail : '';
+  return { inside, prefix, submitted };
+}
+
+type QuestionFence = { content: string; submitted: boolean };
+
 export class PTYSession extends EventEmitter {
   private ptyProcess: ptyModule.IPty | null = null;
   private outputBuffer: string = '';
+  // Acknowledged prompt text remains in the raw turn payload but must no
+  // longer match a blocker, idle signal or reply in subsequent detection.
+  private promptOffset = 0;
+  private get detectionOutput(): string {
+    return this.outputBuffer.slice(this.promptOffset);
+  }
   private _status: SessionStatus = 'pending';
   private _startedAt: Date | null = null;
   private _lastActivityAt: Date | null = null;
@@ -280,6 +307,11 @@ export class PTYSession extends EventEmitter {
   // Task completion detection (idle detection when busy)
   private _taskCompleteTimer: ReturnType<typeof setTimeout> | null = null;
   private _taskCompletePending = false;
+  private question: QuestionFence | null = null;
+  private pasteState = { inside: false, prefix: '' };
+  private inputWrite: {
+    boundary?: { classifierReady: boolean; output: string };
+  } | null = null;
   private static readonly TASK_COMPLETE_DEBOUNCE_MS = 1500;
 
   // Ready detection settle delay — defers session_ready until output goes quiet
@@ -452,8 +484,8 @@ export class PTYSession extends EventEmitter {
     // visible content regardless of how many raw escape sequences surround it.
     // (Slicing raw first caused different cursor-positioning codes at the
     // truncation boundary to produce different stripped text each TUI redraw.)
-    const stripped = this.stripAnsiForStall(this.outputBuffer).trim();
-    const visible = this.stripAnsiForClassifier(this.outputBuffer).trim();
+    const stripped = this.stripAnsiForStall(this.detectionOutput).trim();
+    const visible = this.stripAnsiForClassifier(this.detectionOutput).trim();
     const tail = stripped.slice(-500);
     const fallbackTail = visible.slice(-500);
     const hash = this.simpleHash(tail || fallbackTail);
@@ -508,16 +540,9 @@ export class PTYSession extends EventEmitter {
     // is the more specific/certain signal and should take priority.
     if (
       this._status === 'busy' &&
-      this.adapter.detectTaskComplete?.(this.outputBuffer)
+      this.adapter.detectTaskComplete?.(this.detectionOutput)
     ) {
-      const turnOutput = this.outputBuffer;
-      this._status = 'ready';
-      this._lastBlockingPromptHash = null;
-      this._lastBlockingPromptEmitAt = 0;
-      this.outputBuffer = '';
-      this.clearStallTimer();
-      this.emit('status_changed', 'ready');
-      this.emit('task_complete', turnOutput);
+      if (!this.finishTurn()) return;
       this.logger.info(
         { sessionId: this.id },
         'Task complete (adapter fast-path) — agent returned to idle prompt'
@@ -528,7 +553,7 @@ export class PTYSession extends EventEmitter {
     // Loading suppression: if the adapter detects an active loading indicator
     // (thinking spinner, "esc to interrupt", "Reading N files", etc.),
     // the agent is provably working — suppress stall detection and reschedule.
-    if (this.adapter.detectLoading?.(this.outputBuffer)) {
+    if (this.adapter.detectLoading?.(this.detectionOutput)) {
       this.logger.debug(
         { sessionId: this.id },
         'Loading pattern detected — suppressing stall emission'
@@ -543,7 +568,7 @@ export class PTYSession extends EventEmitter {
     // Tool running suppression: if the adapter detects an external tool/process
     // (browser, bash, node, python, etc.), the agent is working through that tool.
     // Suppress stall detection and emit tool_running event for the UI.
-    const toolInfo = this.adapter.detectToolRunning?.(this.outputBuffer);
+    const toolInfo = this.adapter.detectToolRunning?.(this.detectionOutput);
     if (toolInfo) {
       if (toolInfo.toolName !== this._lastToolRunningName) {
         this._lastToolRunningName = toolInfo.toolName;
@@ -565,7 +590,7 @@ export class PTYSession extends EventEmitter {
     }
 
     // Compute dedup hash from last 500 chars of outputBuffer
-    const tail = this.outputBuffer.slice(-500);
+    const tail = this.detectionOutput.slice(-500);
     const hash = this.simpleHash(tail);
 
     if (hash === this._lastStallHash) {
@@ -591,7 +616,7 @@ export class PTYSession extends EventEmitter {
 
     // Compute recent output for classifier: last 2000 chars, ANSI-stripped
     // while preserving visible symbols/text used by TUI CLIs.
-    const recentRaw = this.outputBuffer.slice(-2000);
+    const recentRaw = this.detectionOutput.slice(-2000);
     const recentOutput = this.stripAnsiForClassifier(recentRaw).trim();
 
     const stallDurationMs = this._stallStartedAt
@@ -675,7 +700,7 @@ export class PTYSession extends EventEmitter {
   }
 
   private getPromptSnippet(maxChars = 280): string | undefined {
-    const normalized = this.stripAnsiForClassifier(this.outputBuffer)
+    const normalized = this.stripAnsiForClassifier(this.detectionOutput)
       .replace(/\s+/g, ' ')
       .trim();
     if (!normalized) {
@@ -696,7 +721,7 @@ export class PTYSession extends EventEmitter {
       method: this.mapLoginTypeToAuthMethod(details.type),
       url: details.url,
       deviceCode:
-        details.deviceCode ?? this.extractDeviceCode(this.outputBuffer),
+        details.deviceCode ?? this.extractDeviceCode(this.detectionOutput),
       instructions: details.instructions,
       promptSnippet: this.getPromptSnippet(),
     };
@@ -850,10 +875,9 @@ export class PTYSession extends EventEmitter {
               .map((k) => k.trim());
             this.sendKeySequence(keys);
           } else {
-            this.writeRaw(`${resp}\r`);
+            this.writeTerminalInput(`${resp}\r`, 'prompt');
           }
           this.emit('blocking_prompt', promptInfo, true);
-          this.outputBuffer = ''; // Prevent stale text from triggering false detections
         } else {
           this.emit('blocking_prompt', promptInfo, false);
         }
@@ -861,12 +885,7 @@ export class PTYSession extends EventEmitter {
       }
 
       case 'task_complete':
-        this._status = 'ready';
-        this._lastBlockingPromptHash = null;
-        this._lastBlockingPromptEmitAt = 0;
-        this.outputBuffer = '';
-        this.clearStallTimer();
-        this.emit('ready');
+        if (!this.finishTurn(true)) break;
         this.logger.info(
           { sessionId: this.id },
           'Stall classified as task_complete, transitioning to ready'
@@ -886,6 +905,166 @@ export class PTYSession extends EventEmitter {
   // ─────────────────────────────────────────────────────────────────────────────
   // Task Completion Detection
   // ─────────────────────────────────────────────────────────────────────────────
+
+  /**
+   * Classify a confirmed end of turn before discarding its output. An idle
+   * prompt can mean the agent is waiting for an answer, not that its task is done.
+   * All completion paths share this boundary; ordinary streamed output does not.
+   */
+  private finishTurn(classifierReady = false): boolean {
+    if (this.inputClosed()) return false;
+    if (this.inputWrite) {
+      // A synchronous hook can arrive before native write reports failure.
+      // Only publish it once the write commits, against the same evidence.
+      this.inputWrite.boundary = { classifierReady, output: this.outputBuffer };
+      return false;
+    }
+
+    const output = this.detectionOutput;
+    // An idle or completion signal must not discard an unresolved prompt,
+    // even when the adapter does not opt into semantic turn parsing.
+    if (this.adapter.detectBlockingPrompt?.(output).detected) {
+      this.detectAndHandleBlockingPrompt();
+      return false;
+    }
+    const login = this.adapter.detectLogin(output);
+    if (login.required) {
+      this._status = 'authenticating';
+      this.cancelTaskComplete();
+      this.clearStallTimer();
+      this.emitAuthRequired(login);
+      return false;
+    }
+    const hasOutput = !!output.trim();
+    if (this.question && (!this.question.submitted || !hasOutput)) return false;
+
+    const semantic = this.adapter.parseTurnOutput;
+    // Only parseTurnOutput opts in to strict reply classification. As in npm
+    // 1.12.3, the streaming parser can find a question but does not need to
+    // classify a reply for nonblank output to complete a submitted legacy turn.
+    const parsed = semantic
+      ? semantic.call(this.adapter, output)
+      : hasOutput
+        ? this.adapter.parseOutput(output.endsWith('\n') ? output : `${output}\n`)
+        : null;
+    const questionText = parsed?.isComplete && parsed.isQuestion ? parsed.content.trim() : '';
+    if (this.question) {
+      let content = questionText;
+      if (semantic) {
+        if (!parsed?.isComplete) return false;
+        if (!parsed.isQuestion && parsed.type !== 'answer' && parsed.type !== 'response') return false;
+        content = parsed.content.trim();
+      }
+      if ((semantic && !content) || content === this.question.content) {
+        this.clearOutputBuffer();
+        return false;
+      }
+    }
+
+    const turnOutput = this.outputBuffer;
+    this.question = questionText ? { content: questionText, submitted: false } : null;
+    this._status = 'ready';
+    this._lastBlockingPromptHash = null;
+    this._lastBlockingPromptEmitAt = 0;
+    this.clearOutputBuffer();
+    this.cancelTaskComplete();
+    this.clearStallTimer();
+
+    if (questionText && parsed) {
+      this.emit('status_changed', 'ready');
+      this.emitParsedMessage(parsed);
+      return false;
+    }
+    if (classifierReady) {
+      // Preserve the external stall classifier's existing ready-event contract.
+      this.emit('ready');
+    } else {
+      this.emit('status_changed', 'ready');
+      this.emit('task_complete', turnOutput);
+    }
+    return true;
+  }
+
+  private inputClosed(): boolean {
+    return this._status === 'stopping' || this._status === 'stopped' || this._status === 'error';
+  }
+
+  private writeTerminalInput(
+    data: string,
+    kind: 'raw' | 'key' | 'task' | 'prompt' = 'raw'
+  ): QuestionFence | null {
+    if (!this.ptyProcess) throw new Error('Session not started');
+    if (this.inputClosed()) throw new Error('Session is no longer running');
+
+    const previousPaste = this.pasteState;
+    const frame = scanInput(data, previousPaste);
+    const previousQuestion = this.question;
+    const previousOutput = this.outputBuffer;
+    const previousOffset = this.promptOffset;
+    const previousStatus = this._status;
+    const acknowledgesPrompt =
+      kind === 'prompt' ||
+      (!!this._lastBlockingPromptHash && (kind === 'key' || frame.submitted));
+    const answersQuestion =
+      previousQuestion && !previousQuestion.submitted && frame.submitted && !acknowledgesPrompt;
+    const startsTurn = !!answersQuestion || (kind === 'task' && !previousQuestion);
+    const clearsBuffer = startsTurn || (
+      previousStatus !== 'busy' && (acknowledgesPrompt || (kind === 'key' && !previousQuestion))
+    );
+    const previousWrite = this.inputWrite;
+    const write: NonNullable<typeof this.inputWrite> = {};
+
+    if (clearsBuffer) this.clearOutputBuffer();
+    else if (acknowledgesPrompt) this.promptOffset = previousOutput.length;
+    if (startsTurn) this._status = 'busy';
+    if (answersQuestion) {
+      this.question = { ...previousQuestion, submitted: true };
+    } else if (kind === 'task' && previousQuestion) {
+      // A new send owns its delayed Enter. Old reply bytes and any older
+      // scheduled Enter remain fenced while the new answer is being typed.
+      this.question = { ...previousQuestion, submitted: false };
+    }
+    const writtenQuestion = this.question;
+
+    this.pasteState = frame;
+    if (startsTurn || acknowledgesPrompt) this.inputWrite = write;
+    try {
+      this.ptyProcess.write(data);
+    } catch (error) {
+      this.pasteState = previousPaste;
+      this.question = previousQuestion;
+      if (!this.inputClosed()) this._status = previousStatus;
+      if (clearsBuffer) {
+        const restored = previousOutput + this.outputBuffer;
+        this.outputBuffer = restored.slice(-PTYSession.MAX_OUTPUT_BUFFER);
+        const trimmed = restored.length - this.outputBuffer.length;
+        this.promptOffset = Math.max(0, previousOffset - trimmed);
+      } else if (acknowledgesPrompt) {
+        const trimmed = previousOutput.length - this.promptOffset;
+        this.promptOffset = Math.max(0, previousOffset - trimmed);
+      }
+      throw error;
+    } finally {
+      this.inputWrite = previousWrite;
+    }
+    if (this.inputClosed()) return null;
+    this._lastActivityAt = new Date();
+    if (startsTurn || (acknowledgesPrompt && kind !== 'prompt')) {
+      this._lastBlockingPromptHash = null;
+      this._lastBlockingPromptEmitAt = 0;
+    }
+    if (startsTurn && (kind === 'task' || previousStatus !== 'busy')) {
+      this.emit('status_changed', 'busy');
+    }
+    if (startsTurn || kind === 'key') {
+      this._stallEmissionCount = 0;
+      this.resetStallTimer();
+    }
+    if (write.boundary && (!previousQuestion || write.boundary.output === this.outputBuffer)) {
+      this.finishTurn(write.boundary.classifierReady);
+    }
+    return writtenQuestion;
+  }
 
   /**
    * Schedule a task_complete transition after a debounce period.
@@ -912,7 +1091,7 @@ export class PTYSession extends EventEmitter {
       this._taskCompleteTimer = null;
       this._taskCompletePending = false;
 
-      const signal = this.isTaskCompleteSignal(this.outputBuffer);
+      const signal = this.isTaskCompleteSignal(this.detectionOutput);
       this.traceTaskCompletion('debounce_fire', { signal });
 
       // Re-check: still busy and task-complete signal still present?
@@ -925,14 +1104,7 @@ export class PTYSession extends EventEmitter {
         return;
       }
 
-      const turnOutput = this.outputBuffer;
-      this._status = 'ready';
-      this._lastBlockingPromptHash = null;
-      this._lastBlockingPromptEmitAt = 0;
-      this.outputBuffer = '';
-      this.clearStallTimer();
-      this.emit('status_changed', 'ready');
-      this.emit('task_complete', turnOutput);
+      if (!this.finishTurn()) return;
       this.traceTaskCompletion('transition_ready', { signal: true });
       this.logger.info(
         { sessionId: this.id },
@@ -953,7 +1125,7 @@ export class PTYSession extends EventEmitter {
    * Returns `false` if the adapter does not implement `detectLoading`.
    */
   public isLoading(): boolean {
-    return this.adapter.detectLoading?.(this.outputBuffer) ?? false;
+    return this.adapter.detectLoading?.(this.detectionOutput) ?? false;
   }
 
   /**
@@ -981,7 +1153,7 @@ export class PTYSession extends EventEmitter {
   ): void {
     if (!this.shouldTraceTaskCompletion()) return;
 
-    const output = this.outputBuffer;
+    const output = this.detectionOutput;
     const detectTaskComplete = this.adapter.detectTaskComplete
       ? this.adapter.detectTaskComplete(output)
       : undefined;
@@ -1050,11 +1222,11 @@ export class PTYSession extends EventEmitter {
       // Re-verify state and ready indicator
       if (this._status !== 'starting' && this._status !== 'authenticating')
         return;
-      if (!this.adapter.detectReady(this.outputBuffer)) return;
+      if (!this.adapter.detectReady(this.detectionOutput)) return;
       this._status = 'ready';
       this._lastBlockingPromptHash = null;
       this._lastBlockingPromptEmitAt = 0;
-      this.outputBuffer = '';
+      this.clearOutputBuffer();
       this.clearStallTimer();
       this.emit('ready');
       this.logger.info({ sessionId: this.id }, 'Session ready (after settle)');
@@ -1142,6 +1314,8 @@ export class PTYSession extends EventEmitter {
       // Cap the buffer to prevent unbounded growth during long tasks.
       // Detection only ever inspects the tail, so trimming is safe.
       if (this.outputBuffer.length > PTYSession.MAX_OUTPUT_BUFFER) {
+        const removed = this.outputBuffer.length - PTYSession.MAX_OUTPUT_BUFFER;
+        this.promptOffset = Math.max(0, this.promptOffset - removed);
         this.outputBuffer = this.outputBuffer.slice(
           -PTYSession.MAX_OUTPUT_BUFFER
         );
@@ -1182,6 +1356,7 @@ export class PTYSession extends EventEmitter {
    * work runs in its own event-loop tick, not inside node-pty's native callback.
    */
   private processOutputBuffer(): void {
+    if (this.inputClosed()) return;
     // Reset stall timer on any new output while busy or authenticating
     if (this._status === 'busy' || this._status === 'authenticating') {
       this.resetStallTimer();
@@ -1192,7 +1367,7 @@ export class PTYSession extends EventEmitter {
     if (this._readySettlePending) {
       if (
         (this._status === 'starting' || this._status === 'authenticating') &&
-        this.adapter.detectReady(this.outputBuffer)
+        this.adapter.detectReady(this.detectionOutput)
       ) {
         this.scheduleReadySettle();
       } else {
@@ -1209,7 +1384,7 @@ export class PTYSession extends EventEmitter {
     // this is safe — it won't prematurely mark the session as ready.
     if (
       (this._status === 'starting' || this._status === 'authenticating') &&
-      this.adapter.detectReady(this.outputBuffer)
+      this.adapter.detectReady(this.detectionOutput)
     ) {
       this.scheduleReadySettle();
       return;
@@ -1217,7 +1392,7 @@ export class PTYSession extends EventEmitter {
 
     // Tool running detection — emit event promptly when busy so UI updates
     if (this._status === 'busy') {
-      const toolInfo = this.adapter.detectToolRunning?.(this.outputBuffer);
+      const toolInfo = this.adapter.detectToolRunning?.(this.detectionOutput);
       if (toolInfo) {
         if (toolInfo.toolName !== this._lastToolRunningName) {
           this._lastToolRunningName = toolInfo.toolName;
@@ -1233,7 +1408,7 @@ export class PTYSession extends EventEmitter {
     // new data chunk instead of being cancelled. The callback re-verifies
     // the task-complete signal before transitioning, so stale triggers are safe.
     if (this._status === 'busy') {
-      const signal = this.isTaskCompleteSignal(this.outputBuffer);
+      const signal = this.isTaskCompleteSignal(this.detectionOutput);
       if (this._taskCompletePending || signal) {
         this.traceTaskCompletion('busy_signal', { signal });
         this.scheduleTaskComplete();
@@ -1254,7 +1429,7 @@ export class PTYSession extends EventEmitter {
 
     // Login detection — only during startup/auth (not after ready/busy)
     if (this._status !== 'ready' && this._status !== 'busy') {
-      const loginDetection = this.adapter.detectLogin(this.outputBuffer);
+      const loginDetection = this.adapter.detectLogin(this.detectionOutput);
       if (loginDetection.required && this._status !== 'authenticating') {
         this._status = 'authenticating';
         this.clearStallTimer();
@@ -1273,7 +1448,7 @@ export class PTYSession extends EventEmitter {
     }
 
     // Check for exit
-    const exitDetection = this.adapter.detectExit(this.outputBuffer);
+    const exitDetection = this.adapter.detectExit(this.detectionOutput);
     if (exitDetection.exited) {
       this._status = 'stopped';
       this.clearStallTimer();
@@ -1301,7 +1476,7 @@ export class PTYSession extends EventEmitter {
 
     // Then check the adapter's detectBlockingPrompt method
     if (this.adapter.detectBlockingPrompt) {
-      const detection = this.adapter.detectBlockingPrompt(this.outputBuffer);
+      const detection = this.adapter.detectBlockingPrompt(this.detectionOutput);
 
       if (detection.detected) {
         // Deduplicate: don't re-emit the same blocking prompt.
@@ -1359,11 +1534,8 @@ export class PTYSession extends EventEmitter {
               .map((k) => k.trim());
             this.sendKeySequence(keys);
           } else {
-            this.writeRaw(`${resp}\r`);
+            this.writeTerminalInput(`${resp}\r`, 'prompt');
           }
-          // Keep the hash so TUI re-renders of the same prompt are deduped.
-          // Clear the buffer to prevent stale text from triggering false detections.
-          this.outputBuffer = '';
           this.emit('blocking_prompt', promptInfo, true);
           return true;
         }
@@ -1373,7 +1545,7 @@ export class PTYSession extends EventEmitter {
           this._status = 'authenticating';
           // Surface login prompts through the dedicated auth event so callers
           // can open OAuth/device-code URLs without parsing blocking_prompt.
-          const inferred = this.adapter.detectLogin(this.outputBuffer);
+          const inferred = this.adapter.detectLogin(this.detectionOutput);
           this.emitAuthRequired({
             type: inferred.required ? inferred.type : undefined,
             url: detection.url ?? inferred.url,
@@ -1423,7 +1595,7 @@ export class PTYSession extends EventEmitter {
 
     // Strip ANSI codes, cursor movement, box-drawing, and spinner chars
     // so regex patterns match the visible text, not raw terminal sequences.
-    const stripped = this.stripAnsiForStall(this.outputBuffer);
+    const stripped = this.stripAnsiForStall(this.detectionOutput);
 
     for (const rule of allRules) {
       // Skip once-rules that have already fired
@@ -1461,10 +1633,10 @@ export class PTYSession extends EventEmitter {
             this.sendKeySequence(rule.keys!);
           } else if (isTuiDefault) {
             // TUI adapter with no explicit responseType — default to Enter
-            this.sendKeys('enter');
+            this.writeTerminalInput(SPECIAL_KEYS.enter, 'prompt');
           } else {
             // Text response (backward compat)
-            this.writeRaw(`${rule.response}\r`);
+            this.writeTerminalInput(`${rule.response}\r`, 'prompt');
           }
 
           // Track once-rules so they don't fire again on TUI re-renders
@@ -1472,10 +1644,6 @@ export class PTYSession extends EventEmitter {
             const ruleKey = `${rule.pattern.source}:${rule.pattern.flags}`;
             this._firedOnceRules.add(ruleKey);
           }
-
-          // Clear the entire buffer — the prompt has been handled and leftover
-          // text (e.g. "Press enter to continue") would block detectReady().
-          this.outputBuffer = '';
 
           const promptInfo: BlockingPromptInfo = {
             type: rule.type,
@@ -1507,29 +1675,29 @@ export class PTYSession extends EventEmitter {
    * Try to parse the output buffer into structured messages
    */
   private tryParseOutput(): void {
-    const parsed = this.adapter.parseOutput(this.outputBuffer);
-
+    if (this.question) return;
+    const parsed = this.adapter.parseOutput(this.detectionOutput);
     if (parsed?.isComplete) {
-      // Clear the buffer for the parsed content
-      this.outputBuffer = '';
-
-      const message: SessionMessage = {
-        id: `${this.id}-msg-${++this.messageCounter}`,
-        sessionId: this.id,
-        direction: 'outbound',
-        type: parsed.type,
-        content: parsed.content,
-        metadata: parsed.metadata,
-        timestamp: new Date(),
-      };
-
-      this.emit('message', message);
-
-      // Also emit specific event for questions
-      if (parsed.isQuestion) {
-        this.emit('question', parsed.content);
+      this.clearOutputBuffer();
+      const questionText = parsed.isQuestion ? parsed.content.trim() : '';
+      if (questionText) {
+        this.question = { content: questionText, submitted: false };
       }
+      this.emitParsedMessage(parsed);
     }
+  }
+
+  private emitParsedMessage(parsed: ParsedOutput): void {
+    this.emit('message', {
+      id: `${this.id}-msg-${++this.messageCounter}`,
+      sessionId: this.id,
+      direction: 'outbound',
+      type: parsed.type,
+      content: parsed.content,
+      metadata: parsed.metadata,
+      timestamp: new Date(),
+    } satisfies SessionMessage);
+    if (parsed.isQuestion) this.emit('question', parsed.content);
   }
 
   /**
@@ -1540,9 +1708,8 @@ export class PTYSession extends EventEmitter {
       throw new Error('Session not started');
     }
 
-    this._lastActivityAt = new Date();
     const formatted = this.adapter.formatInput(data);
-    this.ptyProcess.write(`${formatted}\r`);
+    this.writeTerminalInput(`${formatted}\r`);
 
     this.logger.debug(
       { sessionId: this.id, input: data },
@@ -1554,12 +1721,7 @@ export class PTYSession extends EventEmitter {
    * Write raw data directly to the PTY (no formatting)
    */
   writeRaw(data: string): void {
-    if (!this.ptyProcess) {
-      throw new Error('Session not started');
-    }
-
-    this._lastActivityAt = new Date();
-    this.ptyProcess.write(data);
+    this.writeTerminalInput(data);
   }
 
   /**
@@ -1571,12 +1733,6 @@ export class PTYSession extends EventEmitter {
    * during a render cycle.
    */
   send(message: string): SessionMessage {
-    this._status = 'busy';
-    this.outputBuffer = ''; // Clear stale startup/previous-task text so detectReady guards don't false-negative
-    this.emit('status_changed', 'busy');
-    this._stallEmissionCount = 0;
-    this.resetStallTimer();
-
     const msg: SessionMessage = {
       id: `${this.id}-msg-${++this.messageCounter}`,
       sessionId: this.id,
@@ -1596,9 +1752,10 @@ export class PTYSession extends EventEmitter {
     // Bracketed paste makes the whole payload one atomic paste.
     const formatted = this.adapter.formatInput(message);
     const needsPasteFraming =
-      formatted.includes('\n') || formatted.length > 200;
-    this.writeRaw(
-      needsPasteFraming ? `\x1b[200~${formatted}\x1b[201~` : formatted
+      /[\r\n]/.test(formatted) || formatted.length > 200;
+    const question = this.writeTerminalInput(
+      needsPasteFraming ? BRACKETED_PASTE_START + formatted + BRACKETED_PASTE_END : formatted,
+      'task'
     );
 
     // Send Enter separately after a brief delay
@@ -1609,7 +1766,14 @@ export class PTYSession extends EventEmitter {
       50 + Math.ceil(formatted.length / 1000) * 25,
       400
     );
-    setTimeout(() => this.sendKeys('enter'), enterDelayMs);
+    setTimeout(() => {
+      if (this.inputClosed() || this.question !== question) return;
+      try {
+        this.sendKeys('enter');
+      } catch (error) {
+        this.emit('error', error);
+      }
+    }, enterDelayMs);
 
     this.logger.debug(
       { sessionId: this.id, input: message },
@@ -1644,25 +1808,18 @@ export class PTYSession extends EventEmitter {
 
     const keyList = Array.isArray(keys) ? keys : [keys];
     const normalized = PTYSession.normalizeKeyList(keyList);
-    this._stallEmissionCount = 0;
-    this._lastBlockingPromptHash = null;
-    this._lastBlockingPromptEmitAt = 0;
-    this.outputBuffer = '';
-    this.resetStallTimer();
-
     for (const key of normalized) {
       const sequence = SPECIAL_KEYS[key];
 
       if (sequence) {
-        this._lastActivityAt = new Date();
-        this.ptyProcess.write(sequence);
+        this.writeTerminalInput(sequence, 'key');
         this.logger.debug({ sessionId: this.id, key }, 'Sent special key');
       } else {
         this.logger.warn(
           { sessionId: this.id, key },
           'Unknown special key, sending as literal'
         );
-        this.ptyProcess.write(key);
+        this.writeTerminalInput(key, 'key');
       }
     }
   }
@@ -1751,10 +1908,11 @@ export class PTYSession extends EventEmitter {
    */
   async selectMenuOption(optionIndex: number): Promise<void> {
     for (let i = 0; i < optionIndex; i++) {
+      if (this.inputClosed()) return;
       this.sendKeys('down');
       await this.delay(50);
     }
-    this.sendKeys('enter');
+    if (!this.inputClosed()) this.sendKeys('enter');
   }
 
   /**
@@ -1763,7 +1921,11 @@ export class PTYSession extends EventEmitter {
    */
   private sendKeySequence(keys: string[]): void {
     keys.forEach((key, i) => {
-      setTimeout(() => this.sendKeys(key), i * 50);
+      setTimeout(() => {
+        if (this.inputClosed()) return;
+        const [normalized] = PTYSession.normalizeKeyList([key]);
+        this.writeTerminalInput(SPECIAL_KEYS[normalized] ?? normalized, 'prompt');
+      }, i * 50);
     });
   }
 
@@ -1783,16 +1945,14 @@ export class PTYSession extends EventEmitter {
       throw new Error('Session not started');
     }
 
-    this._lastActivityAt = new Date();
-
     if (useBracketedPaste) {
-      this.ptyProcess.write(BRACKETED_PASTE_START + text + BRACKETED_PASTE_END);
+      this.writeTerminalInput(BRACKETED_PASTE_START + text + BRACKETED_PASTE_END);
       this.logger.debug(
         { sessionId: this.id, length: text.length },
         'Pasted text with bracketed paste mode'
       );
     } else {
-      this.ptyProcess.write(text);
+      this.writeTerminalInput(text);
       this.logger.debug(
         { sessionId: this.id, length: text.length },
         'Pasted text without bracketed paste'
@@ -1801,12 +1961,9 @@ export class PTYSession extends EventEmitter {
   }
 
   /**
-   * Kill the PTY process
-   */
-  /**
    * Notify the session of an external hook event (e.g. from Claude Code HTTP hooks).
    * Resets the stall timer so hook-managed sessions don't get false stall escalations.
-   * For "task_complete" events, transitions the session to ready.
+   * A task_complete hook supplies a turn boundary for question-aware adapters.
    */
   notifyHookEvent(event: string): void {
     switch (event) {
@@ -1817,15 +1974,7 @@ export class PTYSession extends EventEmitter {
         // Intentionally silent — fires on every tool use and is too noisy even at debug level.
         break;
       case 'task_complete': {
-        // Hook says the agent finished — transition to ready.
-        const turnOutput = this.outputBuffer;
-        this._status = 'ready';
-        this._lastBlockingPromptHash = null;
-        this._lastBlockingPromptEmitAt = 0;
-        this.outputBuffer = '';
-        this.clearStallTimer();
-        this.emit('status_changed', 'ready');
-        this.emit('task_complete', turnOutput);
+        if (!this.finishTurn()) break;
         this.logger.info(
           { sessionId: this.id, event },
           'Hook event: task_complete → ready'
@@ -1840,7 +1989,7 @@ export class PTYSession extends EventEmitter {
         // detectBlockingPrompt deduplicates those re-renders instead of
         // emitting a flood of duplicate blocking_prompt events.
         this._lastActivityAt = new Date();
-        this.outputBuffer = '';
+        this.clearOutputBuffer();
         this.resetStallTimer();
         break;
       default:
@@ -1873,6 +2022,7 @@ export class PTYSession extends EventEmitter {
    * Clear output buffer
    */
   clearOutputBuffer(): void {
+    this.promptOffset = 0;
     this.outputBuffer = '';
   }
 

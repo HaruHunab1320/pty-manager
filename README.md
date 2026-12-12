@@ -154,7 +154,8 @@ class MyCLIAdapter extends BaseCLIAdapter {
       type: 'response',
       content: output.trim(),
       isComplete: true,
-      isQuestion: output.includes('?'),
+      // Only set this when the CLI's protocol identifies an actual question.
+      isQuestion: false,
     };
   }
 
@@ -209,7 +210,7 @@ class PTYManager extends EventEmitter {
 | `message` | `SessionMessage` | Parsed message received |
 | `question` | `SessionHandle, question` | Question detected |
 | `stall_detected` | `SessionHandle, recentOutput, stallDurationMs` | Output stalled, needs classification |
-| `task_complete` | `SessionHandle` | Agent finished task, returned to idle |
+| `task_complete` | `SessionHandle, output` | Agent finished task, returned to idle |
 
 ### SpawnConfig
 
@@ -495,6 +496,18 @@ This mirrors the `readySettlePending` pattern used for startup ready detection, 
 
 If the fast-path timer doesn't fire (e.g. the prompt indicator disappears from the buffer), the session falls back to stall detection which emits `stall_detected` for external classification.
 
+### Question-aware adapters
+
+Implementing `parseTurnOutput(output: string): ParsedOutput | null` opts an adapter into strict reply detection at confirmed completion boundaries (settled idle prompt, stall fast path, external classification, or completion hook). The session passes the current detection window as raw text, which may end without a newline. A complete, nonempty question emits `message` and `question` and leaves the session ready for an answer. Without `parseTurnOutput`, `parseOutput` still detects questions, as in 1.12.3. Ordinary turns without questions still complete with the raw output.
+
+The adapter must identify the latest assistant message, strip terminal chrome and input echoes, and give the same question consistent text across redraws. A complete result with empty content identifies a known redraw. Return `null` or an incomplete result for ambiguous or partial output so the session can retain it for the next boundary. Ready-state questions emitted by the adapter's streaming parser should use the same question text.
+
+While a question is pending, the first successful CR or LF outside bracketed paste submits the answer. This includes Enter, Return, Ctrl+M and Ctrl+J. A recognized repeat of the same question is treated as a redraw, even if intentionally asked again. Ordinary busy-turn input, including pager keys, preserves the raw completion payload within the session's existing buffer cap.
+
+After submission, an opted-in adapter must return a complete, distinct question or a complete, nonempty `response` or `answer` from `parseTurnOutput`. The session does not fall back to `parseOutput` when that method cannot identify a reply. A legacy adapter keeps the 1.12.3 default: nonblank output at a confirmed boundary can complete the turn without reply classification, including a generic `response`, an explicit `answer`, or raw output the parser does not classify. The tradeoff is that a legacy adapter can still complete on nonblank chrome, a footer redraw, or input echo. Implement `parseTurnOutput` to reject those when the adapter can distinguish them; emitting `answer` from `parseOutput` alone does not opt in.
+
+Completion hooks carry no turn identifier. A silent hook after submission leaves the session busy because it could belong to the question. If the reply arrives after the hook, the adapter needs another completion boundary. An unresolved blocking prompt or login request takes precedence over completion in either mode.
+
 ### Task Completion Trace Logs (Claude-focused)
 
 `PTYSession` now emits structured debug logs with message `"Task completion trace"` at each completion transition point:
@@ -543,23 +556,23 @@ The timeline classifies each trace step as:
 - `completed`
 
 ```typescript
-// Enable stall detection with a pluggable classifier
+import { PTYManager } from 'pty-manager';
+
+// Configure detection and classification on the manager.
+const manager = new PTYManager({
+  stallDetectionEnabled: true,
+  stallTimeoutMs: 15000,
+  onStallClassify: async (_sessionId, output) =>
+    output.includes('Press Enter to continue')
+      ? { state: 'waiting_for_input', prompt: 'Press Enter to continue' }
+      : { state: 'still_working' },
+});
+
+// After registering an adapter, a session can override just the timeout.
 const session = await manager.spawn({
   name: 'agent',
   type: 'claude',
-  stallDetection: {
-    enabled: true,
-    timeoutMs: 15000,
-    classify: async (output, stallDurationMs) => {
-      // Use an LLM or heuristics to classify the stalled output
-      return {
-        type: 'blocking_prompt',
-        confidence: 0.9,
-        suggestedResponse: 'keys:enter',  // or plain text like 'y'
-        reasoning: 'Trust folder dialog detected',
-      };
-    },
-  },
+  stallTimeoutMs: 20000,
 });
 ```
 
