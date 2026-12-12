@@ -28,7 +28,7 @@ function fixture(t, PTYSession, mode = 'legacy') {
     detectTaskComplete: output => output.endsWith(footer),
     parseOutput(output) {
       const content = output.replace(footer, '').trim();
-      if (!content) return null;
+      if (!content || (mode === 'question-only' && content === reply)) return null;
       const isQuestion = mode !== 'none' && [question, nextQuestion].includes(content);
       return {
         type: mode === 'typed-answer' && content === reply ? 'answer' : 'response',
@@ -112,11 +112,41 @@ for (const format of ['require', 'import']) {
     assert.deepEqual(x.completed, [], 'an unanswered question survives a duplicate hook');
   });
 
-  for (const paint of ['unknown paint\r\n', footer, 'answer echo: 4' + footer]) {
-    test(`${format}: generic parser cannot certify ${JSON.stringify(paint)} as a reply`, t => {
+  for (const boundary of ['hook', 'settled idle']) {
+    test(`${format}: a legacy generic reply completes at ${boundary} with raw output`, t => {
       const x = fixture(t, PTYSession);
-      // A ready-state question is visible even on main, so the assertion below
-      // isolates the post-answer false-positive behavior from initial detection.
+      x.data(question); x.hook();
+      assert.deepEqual(x.questions, [question]);
+      x.session.write('4');
+      assert.deepEqual(x.writes, ['4\r']);
+      x.hook();
+      assert.deepEqual(x.completed, [], 'a silent hook after Enter is not a reply');
+      const raw = reply + footer;
+      assert.equal(x.adapter.parseOutput(raw + '\n').type, 'response');
+      x.data(raw);
+      if (boundary === 'hook') x.hook();
+      else { x.tick(1); x.tick(1501); }
+      assert.deepEqual(x.completed, [raw], 'preserve the npm 1.12.3 legacy reply default');
+      assert.equal(x.session.status, 'ready');
+      assert.equal(x.session.getOutputBuffer(), '');
+    });
+  }
+
+  test(`${format}: a legacy question-only parser keeps raw reply completion`, t => {
+    const x = fixture(t, PTYSession, 'question-only');
+    x.data(question); x.hook();
+    assert.deepEqual(x.questions, [question]);
+    x.session.write('4');
+    const raw = reply + footer;
+    assert.equal(x.adapter.parseOutput(raw + '\n'), null);
+    x.data(raw); x.hook();
+    assert.deepEqual(x.completed, [raw], 'npm 1.12.3 did not require the legacy parser to label a reply');
+    assert.equal(x.session.status, 'ready');
+  });
+
+  for (const paint of ['unknown paint\r\n', 'footer only' + footer, 'answer echo: 4' + footer]) {
+    test(`${format}: an opted-in parser cannot certify ${JSON.stringify(paint)} as a reply`, t => {
+      const x = fixture(t, PTYSession, 'semantic');
       x.session._status = 'ready';
       x.data(question + '\r\n'); x.tick(1);
       assert.deepEqual(x.questions, [question]);
@@ -125,6 +155,7 @@ for (const format of ['require', 'import']) {
       x.data(paint); x.hook();
       assert.deepEqual(x.completed, [], 'no semantic evidence of a reply');
       assert.equal(x.session.status, 'busy');
+      assert.equal(x.session.getOutputBuffer(), paint, 'unrecognized output remains available to the semantic parser');
     });
   }
 

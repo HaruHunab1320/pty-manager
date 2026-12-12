@@ -5,11 +5,11 @@ All notable changes to `pty-manager` will be documented in this file.
 ## [1.12.4] - Unreleased
 
 ### Fixed
-- Preserve question delivery for existing adapters without treating unknown output, input echoes or a footer redraw as a reply. A recognized reply or follow-up question must follow successful answer submission.
+- Preserve question delivery for existing adapters. Keep unresolved blocking prompts and login requests from being discarded at a completion boundary.
 - Keep the question pending when native input fails, bracketed paste is still open, or a delayed Enter has not been delivered. Preserve the raw completion payload across ordinary pager and menu input.
 
 ### Adapter compatibility
-- After a question, use `parseTurnOutput` or an explicit `answer` from `parseOutput` to identify a reply. A generic streaming `response` no longer confirms a reply; ordinary turns still complete with raw output.
+- Adapters that implement `parseTurnOutput` opt in to strict reply detection after a question. Adapters without it retain the 1.12.3 default: a generic response, explicit answer, or other nonblank output can complete a submitted turn at a confirmed boundary. That legacy path can still mistake footer redraws or input echoes for replies. Ordinary turns still complete with raw output.
 
 ## [1.12.3]
 

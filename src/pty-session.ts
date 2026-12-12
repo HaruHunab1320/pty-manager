@@ -935,35 +935,33 @@ export class PTYSession extends EventEmitter {
       this.emitAuthRequired(login);
       return false;
     }
+    const hasOutput = !!output.trim();
+    if (this.question && (!this.question.submitted || !hasOutput)) return false;
+
     const semantic = this.adapter.parseTurnOutput;
-    // npm 1.12.3 already consults the legacy parser at a turn boundary.
-    // Preserve its positive question detections, but do not promote generic
-    // streaming responses to reply evidence after a question is submitted.
-    const legacy =
-      !semantic && output.trim() && (!this.question || this.question.submitted)
+    // Only parseTurnOutput opts in to strict reply classification. As in npm
+    // 1.12.3, the streaming parser can find a question but does not need to
+    // classify a reply for nonblank output to complete a submitted legacy turn.
+    const parsed = semantic
+      ? semantic.call(this.adapter, output)
+      : hasOutput
         ? this.adapter.parseOutput(output.endsWith('\n') ? output : `${output}\n`)
         : null;
-    const legacyQuestion = legacy?.isComplete && legacy.isQuestion && legacy.content.trim();
-    let parsed: ParsedOutput | null = null;
-    if (semantic || this.question || legacyQuestion) {
-      if (this.question && (!this.question.submitted || !output.trim())) {
-        return false;
-      }
-      parsed = semantic ? semantic.call(this.adapter, output) : legacy;
-      if (this.question) {
+    const questionText = parsed?.isComplete && parsed.isQuestion ? parsed.content.trim() : '';
+    if (this.question) {
+      let content = questionText;
+      if (semantic) {
         if (!parsed?.isComplete) return false;
-        const isReply = parsed.type === 'answer' || (semantic && parsed.type === 'response');
-        if (!parsed.isQuestion && !isReply) return false;
-        const content = parsed.content.trim();
-        if (!content || content === this.question.content) {
-          this.clearOutputBuffer();
-          return false;
-        }
+        if (!parsed.isQuestion && parsed.type !== 'answer' && parsed.type !== 'response') return false;
+        content = parsed.content.trim();
+      }
+      if ((semantic && !content) || content === this.question.content) {
+        this.clearOutputBuffer();
+        return false;
       }
     }
 
     const turnOutput = this.outputBuffer;
-    const questionText = parsed?.isComplete && parsed.isQuestion ? parsed.content.trim() : '';
     this.question = questionText ? { content: questionText, submitted: false } : null;
     this._status = 'ready';
     this._lastBlockingPromptHash = null;
