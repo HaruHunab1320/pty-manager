@@ -154,7 +154,8 @@ class MyCLIAdapter extends BaseCLIAdapter {
       type: 'response',
       content: output.trim(),
       isComplete: true,
-      isQuestion: output.includes('?'),
+      // Only set this when the CLI's protocol identifies an actual question.
+      isQuestion: false,
     };
   }
 
@@ -209,7 +210,7 @@ class PTYManager extends EventEmitter {
 | `message` | `SessionMessage` | Parsed message received |
 | `question` | `SessionHandle, question` | Question detected |
 | `stall_detected` | `SessionHandle, recentOutput, stallDurationMs` | Output stalled, needs classification |
-| `task_complete` | `SessionHandle` | Agent finished task, returned to idle |
+| `task_complete` | `SessionHandle, output` | Agent finished task, returned to idle |
 
 ### SpawnConfig
 
@@ -494,6 +495,16 @@ When a busy session's output matches the adapter's task-complete signal (`detect
 This mirrors the `readySettlePending` pattern used for startup ready detection, and ensures the `task_complete` event fires reliably even when TUI chrome continues rendering after the agent has finished its task.
 
 If the fast-path timer doesn't fire (e.g. the prompt indicator disappears from the buffer), the session falls back to stall detection which emits `stall_detected` for external classification.
+
+### Question-aware adapters
+
+An adapter can implement `parseTurnOutput(output: string): ParsedOutput | null` to identify questions and replies at a confirmed completion boundary (settled idle prompt, stall fast path, external classification, or completion hook). The session passes the current detection window as raw text, which may end without a newline. A complete, nonempty question emits `message` and `question` and leaves the session ready for an answer. Without `parseTurnOutput`, an explicit question from `parseOutput` still opens a question turn, as in 1.12.3. Ordinary turns without questions still complete with the raw output.
+
+The adapter must identify the latest assistant message, strip terminal chrome and input echoes, and give the same question consistent text across redraws. A complete result with empty content identifies a known redraw. Return `null` or an incomplete result for ambiguous or partial output so the session can retain it for the next boundary. Ready-state questions emitted by the adapter's streaming parser should use the same question text.
+
+While a question is pending, the first successful CR or LF outside bracketed paste submits the answer. This includes Enter, Return, Ctrl+M and Ctrl+J. A subsequent boundary needs a complete, distinct question or a complete, nonempty reply: `response` or `answer` from `parseTurnOutput`, or an explicit `answer` from `parseOutput`. Only use `answer` for a recognized assistant reply, not arbitrary terminal text. A repeated question is treated as a redraw, even if intentionally asked again. Ordinary busy-turn input, including pager keys, preserves the raw completion payload within the session's existing buffer cap.
+
+Completion hooks carry no turn identifier. A silent hook after submission leaves the session busy because it could belong to the question. A hook-only adapter needs recognizable reply bytes by the time the hook arrives, or another completion signal after the reply. If an existing adapter reports questions but returns only generic `response` for replies, add `parseTurnOutput` (or explicitly classify recognized replies as `answer`) to resume completion after a question. The session will not guess from unknown output, footer redraws, or input echo.
 
 ### Task Completion Trace Logs (Claude-focused)
 
